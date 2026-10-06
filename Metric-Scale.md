@@ -9,7 +9,7 @@ MV-SAM3D outputs are **not in physical units**. DA3 depth and SAM 3D object scal
 | Problem | Measured cause | Consequence |
 | --- | --- | --- |
 | Bearing shape is wrong | The issue #9 photos are only **502 × 668 px**. The bearing covers **18–28 px** (265–629 px area, < 0.2 % of the image). SAM 3D reconstructs it as a sphere **sliced flat** about one third of the way through (PCA extents 1 : 0.94 : 0.67, 264 surface shells, mesh volume only 12 % of its convex hull, sphericity 0.13 where a sphere is 1.0). | The bearing mesh cannot serve as a reference shape or volume. |
-| Bearing size is wrong after `--pose_opt_optimize_scale` | The optimizer fits the mesh to DA3 points selected by mask back-projection with a **10 % relative depth tolerance** (≈ 0.05 DA3 units at this distance, twice the bearing diameter). For the bearing, the selected target cloud (1,133 points, reproduced exactly from the run log's 1,131) spans **0.048 DA3 units**, while the bearing is **0.0226** wide. | Bearing scale grew **0.0238 → 0.0382 (× 1.61)**, cup scale shrank × 0.90. Cup-to-bearing size ratio changed by × 1.8 between the two GLBs. |
+| Bearing size is wrong after `--pose_opt_optimize_scale` | The optimizer fits the mesh to DA3 points selected by mask back-projection with a **10 % relative depth tolerance** (≈ 0.05 DA3 units at this distance, twice the bearing diameter). For the bearing, the selected target cloud (1,133 points, reproduced exactly from the run log's 1,131) spans **0.048 DA3 units**, while the bearing is **0.0226** wide. | Bearing scale grew **0.0238 → 0.0382 (× 1.61)**, cup scale shrank × 0.90. Cup-to-bearing size ratio changed by × 1.8 between the two GLBs. **Fixed 2026-10-05**, see [below](#pose-optimization-fix-2026-10-05). |
 | Volume calibration gives a wrong scale | `measure_scene_volumes.py` divides a known volume by the **mesh volume** of the reference. The bearing mesh is fragmented and truncated, so its volume is far below a sphere's. | Linear scale error of roughly × 2 even before pose optimization. Do not use this bearing mesh for volume calibration. |
 | Cup shape is distorted | SAM 3D cup has a rim wider than its height (rim/height 1.06), with 13.6 % RMS residual to a fitted frustum. The photos indicate rim/height ≈ 0.85. | Cup dimensions from the mesh are approximate even with a correct scale. |
 
@@ -56,13 +56,35 @@ The best photo-based estimate is **height ≈ 95–100 mm, rim ≈ 82–90 mm, b
 1. **Photograph at full resolution.** Upload or copy the original camera files (≥ 12 MP). GitHub issue attachments of 502 × 668 px are too small.
 2. **Make the reference big in the frame.** The reference should be at least **40–50 px wide** in every photo after downscaling, ideally ≥ 1 % of the image. Use a larger sphere (≥ 20–25 mm, matte if possible) or a flat printed ruler / ArUco / checkerboard placed next to the object at the same distance. An 8 mm polished bearing is too small and too reflective.
 3. **Take 8–20 views** around the object, keeping the reference visible.
-4. **Do not use `--pose_opt_optimize_scale` for small reference objects.** It changes each object's scale independently and inflated the bearing by 61 %.
+4. **Scale optimization now skips small objects automatically.** `--pose_opt_optimize_scale` keeps the scale of any object narrower than 32 px in every view fixed (`--pose_opt_min_scale_px`). Before this fix it inflated the bearing by 61 %. Even with the fix, use the reference only for its silhouette (step 5), not its optimized mesh.
 5. **Derive the scale from the reference silhouette and DA3 depth**, not from the reconstructed reference mesh or its volume, then multiply object dimensions measured in the DA3 frame. The script below automates this.
 6. **Validate** against at least one independently measured dimension (for example, cup height measured with a ruler) before reporting sizes.
 
+## Pose-optimization fix (2026-10-05)
+
+Two changes in `sam3d_objects/pose_align/pose_optimization.py` and `run_inference_weighted.py`:
+
+1. **Size-aware depth tolerance** (`--pose_opt_size_tolerance`, default 0.5). When selecting target points, the depth tolerance is now capped at half of the object's apparent size in each view (equivalent mask diameter × median mask depth / focal length). It used to be 10 % of depth for every object. `none` restores the old behavior. For the bearing the cap is 0.010–0.012 DA3 units instead of about 0.05, and the target drops from 1,133 to 493 points. The cup's cap (0.12–0.16) is above its 10 % tolerance, so its target is unchanged: the same 160,787 points.
+2. **Small-object scale guard** (`--pose_opt_min_scale_px`, default 32; 0 disables). If an object's mask is narrower than this many pixels (equivalent-circle diameter) in **every** view, its scale stays fixed and only rotation and translation are optimized. A warning is logged.
+
+Change 1 alone reduced the bearing inflation from × 1.61 to × 1.25. The remaining growth comes from fitting a truncated mesh to a full visible-hemisphere target. A tested alternative rejected points seen outside the mask in any view. It left only 173 points and inflated the bearing × 3.9, so it was not kept.
+
+Issue #9 rerun with the same command (`--run_pose_optimization --pose_opt_optimize_scale`), RTX 4090:
+
+| | Bearing scale | Bearing largest extent (mm, × 354.7) | Cup scale |
+| --- | ---: | ---: | ---: |
+| Before (original pose) | 0.02379 | 8.4 | 0.3347 |
+| Before (optimized) | 0.03821 | 13.5 | 0.3012 |
+| Size-aware tolerance only | 0.02966 | ≈ 10.5 | 0.3009 |
+| **After both changes (optimized)** | **0.02379** (fixed, 28.3 px < 32) | **8.4** (ratio 1.05) | **0.3010** |
+
+The bearing mesh is still flattened (shortest/longest extent 0.67). Only better photos fix that. As before, automatic grounding rejected the bearing's support plane, so the run exits 1 after writing both merged GLBs. This grounding failure predates the fix.
+
+Tests: `python -m unittest discover -s tests -p test_pose_target_extraction.py -v` (synthetic 8 mm sphere in front of a wall: the old tolerance pulls in wall points, the new one keeps the target within the sphere). The full suite passes: 60 tests, 1 opt-in CUDA test skipped.
+
 ## Script
 
-`scripts/sphere_metric_scale.py` implements step 5. *Status: added on a working branch, pending merge.*
+`scripts/sphere_metric_scale.py` implements step 5. *Status: in pull request [#14](https://github.com/wyim-pgl/MV-SAM3D/pull/14) (branch `fix/metric-scale-small-reference`), pending merge into `main`.*
 
 ```bash
 python scripts/sphere_metric_scale.py \
